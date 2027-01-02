@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IELTS Reading Timer</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #eef2f1; --ink: #17312f; --muted: #526b68;
+  --track: #d2dcda; --fill: #1f7a6d; --on-fill: #fff; --alert: #b3401f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10201f; --ink: #e6efed; --muted: #9db3b0;
+    --track: #274240; --fill: #62c4b3; --on-fill: #0c1c1a; --alert: #ff9b78;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; min-height: 100dvh;
+  display: grid; place-items: center; padding: 24px 16px;
+  background: var(--bg); color: var(--ink);
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+}
+main { width: 100%; max-width: 760px; }
+h1 { margin: 0; font-size: 1rem; font-weight: 600; color: var(--muted); }
+#time {
+  font-size: clamp(5rem, 27vw, 14rem); font-weight: 650; line-height: 1.1;
+  letter-spacing: -.04em; font-variant-numeric: tabular-nums; margin: 12px 0 0;
+}
+#status { min-height: 1.6em; margin: 0 0 28px; color: var(--muted); }
+.low #time, .done #time, .done #status { color: var(--alert); }
+.passages { display: grid; gap: 6px; }
+.passage { min-width: 0; color: var(--muted); }
+.pick {
+  display: block; width: 100%; padding: 0; border: 0; background: none; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.bar { display: block; height: 16px; border-radius: 4px; background: var(--track); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: var(--fill); }
+.label { display: block; padding: 10px 0 2px; font-size: .875rem; }
+.minutes { display: inline-flex; align-items: center; gap: 4px; min-height: 44px; font-size: 1.25rem; font-weight: 700; cursor: text; }
+.minutes input {
+  width: 2.4em; height: 36px; padding: 0 4px; border: 0; border-bottom: 2px dashed var(--muted); border-radius: 4px 4px 0 0;
+  background: transparent; color: inherit; font: inherit; text-align: center; appearance: textfield; -moz-appearance: textfield;
+}
+.minutes input::-webkit-inner-spin-button, .minutes input::-webkit-outer-spin-button { appearance: none; -webkit-appearance: none; margin: 0; }
+.minutes input:hover:enabled, .minutes input:focus { background: var(--track); }
+.minutes input:focus { outline: 0; border-bottom: 2px solid var(--fill); color: var(--ink); }
+.minutes input:disabled { border-color: transparent; opacity: 1; -webkit-text-fill-color: currentColor; cursor: default; }
+.passage.on { color: var(--ink); }
+.passage.on .bar { outline: 2px solid var(--ink); outline-offset: 2px; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 28px; }
+.controls button {
+  min-height: 48px; padding: 0 24px; border-radius: 8px; font: inherit; font-weight: 600;
+  cursor: pointer; border: 1px solid var(--muted); background: transparent; color: var(--ink);
+}
+.controls #toggle { min-width: 9.5em; background: var(--fill); border-color: var(--fill); color: var(--on-fill); }
+.controls label { display: flex; align-items: center; gap: 8px; min-height: 48px; cursor: pointer; }
+input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--fill); }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 4px; }
+.hint { min-height: 1.6em; margin: 4px 0 0; font-size: .8125rem; color: var(--muted); }
+.hint button { margin-left: 8px; padding: 4px; border: 0; background: none; color: var(--ink); font: inherit; text-decoration: underline; cursor: pointer; }
+.keys { margin: 24px 0 0; font-size: .8125rem; color: var(--muted); }
+@media (hover: none) { .keys { display: none; } }
+</style>
+</head>
+<body>
+<main id="app">
+  <h1>IELTS Reading Timer</h1>
+  <p id="time" role="timer">15:00</p>
+  <p id="status" aria-live="polite"></p>
+  <div class="passages" id="passages"></div>
+  <p class="hint"><span id="hint"></span><button id="defaults" type="button">初期値に戻す</button></p>
+  <div class="controls">
+    <button id="toggle" type="button">スタート</button>
+    <button id="reset" type="button">リセット</button>
+    <label><input type="checkbox" id="auto" checked>終わったら次のパッセージへ進む</label>
+  </div>
+  <p class="keys">Space：スタート／一時停止　R：リセット　1・2・3：パッセージ選択</p>
+</main>
+<script>
+// 各パッセージの制限時間の初期値（分）。画面の数字をクリックして各自が上書きできる
+const DEFAULTS = [15, 20, 25];
+const KEY = 'ielts-reading-timer:minutes';
+const valid = m => Number.isInteger(m) && m >= 1 && m <= 180;
+
+function load() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY));
+    if (Array.isArray(saved) && saved.length === DEFAULTS.length && saved.every(valid)) return saved;
+  } catch {}
+  return [...DEFAULTS];
+}
+let minutes = load();
+
+const $ = id => document.getElementById(id);
+let durations = minutes.map(m => m * 60000);
+let current = 0, remaining = durations[0], endAt = 0;
+let running = false, done = false;
+let audio = null, sounds = [], wakeLock = null;
+
+const passages = minutes.map((m, i) => {
+  const box = document.createElement('div');
+  box.className = 'passage';
+  box.innerHTML = `
+    <button class="pick" type="button"><span class="bar"><i></i></span><span class="label">Passage ${i + 1}</span></button>
+    <label class="minutes"><input type="number" inputmode="numeric" min="1" max="180" aria-label="Passage ${i + 1}の時間（分）">分</label>`;
+  const pick = box.querySelector('.pick'), input = box.querySelector('input'), fill = box.querySelector('i');
+  pick.onclick = () => select(i);
+  input.onfocus = () => {
+    // 途中まで計ったタイマーは消さない
+    if (done || remaining === durations[current]) select(i);
+    input.select();
+  };
+  input.onchange = () => {
+    const next = [...minutes];
+    next[i] = Number(input.value);
+    setMinutes(valid(next[i]) ? next : minutes);
+  };
+  input.onkeydown = e => {
+    if (e.key === 'Escape') input.value = minutes[i];
+    if (e.key === 'Enter' || e.key === 'Escape') input.blur();
+  };
+  $('passages').append(box);
+  return { box, pick, input, fill };
+});
+
+function setMinutes(next) {
+  const changed = next[current] !== minutes[current];
+  minutes = next;
+  durations = minutes.map(m => m * 60000);
+  try { localStorage.setItem(KEY, JSON.stringify(minutes)); } catch {}
+  showMinutes();
+  changed ? select(current) : render();
+}
+function showMinutes() {
+  $('passages').style.gridTemplateColumns = minutes.map(m => `minmax(72px, ${m}fr)`).join(' ');
+  minutes.forEach((m, i) => {
+    passages[i].input.value = m;
+  });
+  $('defaults').hidden = minutes.every((m, i) => m === DEFAULTS[i]);
+}
+
+// 裏のタブでは画面更新が遅れるため、終了音は開始時に予約しておく
+function clearSounds() {
+  sounds.forEach(o => { try { o.stop(); } catch {} });
+  sounds = [];
+}
+function scheduleSounds() {
+  clearSounds();
+  if (!audio || !running) return;
+  let at = audio.currentTime + Math.max(0, endAt - Date.now()) / 1000;
+  for (let i = current; i < durations.length; i++) {
+    if (i > current) at += durations[i] / 1000;
+    [0, .35, .7].forEach((d, n) => {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = [660, 660, 880][n];
+      g.gain.setValueAtTime(.3, at + d);
+      g.gain.exponentialRampToValueAtTime(.001, at + d + .6);
+      o.connect(g).connect(audio.destination);
+      o.start(at + d);
+      o.stop(at + d + .6);
+      sounds.push(o);
+    });
+    if (!$('auto').checked) break;
+  }
+}
+
+async function keepAwake() {
+  if (!running || wakeLock || document.hidden || !navigator.wakeLock) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!running) return lock.release();
+    wakeLock = lock;
+    lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+  } catch {}
+}
+function allowSleep() { wakeLock?.release(); wakeLock = null; }
+
+function select(i) {
+  running = done = false;
+  current = i;
+  remaining = durations[i];
+  clearSounds();
+  allowSleep();
+  render();
+}
+async function start() {
+  if (done) select(current);
+  running = true;
+  endAt = Date.now() + remaining;
+  render();
+  keepAwake();
+  try {
+    audio ??= new (window.AudioContext || window.webkitAudioContext)();
+    await audio.resume();
+    scheduleSounds();
+  } catch {}
+}
+function pause() {
+  tick();
+  if (!running) return;
+  running = false;
+  clearSounds();
+  allowSleep();
+  render();
+}
+const toggle = () => running ? pause() : start();
+
+function tick() {
+  if (!running) return;
+  const now = Date.now();
+  while (now >= endAt) {
+    if ($('auto').checked && current < durations.length - 1) {
+      current++;
+      endAt += durations[current];
+    } else {
+      running = false;
+      done = true;
+      remaining = 0;
+      allowSleep();
+      return render();
+    }
+  }
+  remaining = endAt - now;
+  render();
+}
+
+function render() {
+  const s = Math.ceil(remaining / 1000);
+  const text = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  const fresh = remaining === durations[current];
+  const state = done ? '時間です' : running ? '計測中' : fresh ? '準備完了' : '一時停止中';
+  const status = `Passage ${current + 1}　${state}`;
+  $('time').textContent = text;
+  if ($('status').textContent !== status) $('status').textContent = status;
+  $('toggle').textContent = running ? '一時停止' : done ? 'もう一度' : fresh ? 'スタート' : '再開';
+  $('app').className = done ? 'done' : s <= 60 ? 'low' : '';
+  document.title = running || done || !fresh ? `${text} P${current + 1}` : 'IELTS Reading Timer';
+  $('defaults').disabled = running;
+  $('hint').textContent = running ? '計測中は時間を変更できません' : '数字をクリックすると時間を変更できます（1〜180分）';
+  passages.forEach(({ box, pick, input, fill }, i) => {
+    box.classList.toggle('on', i === current);
+    pick.setAttribute('aria-pressed', i === current);
+    input.disabled = running;
+    const used = i === current ? 1 - remaining / durations[i] : 0;
+    fill.style.width = `${used * 100}%`;
+  });
+}
+
+$('toggle').onclick = toggle;
+$('reset').onclick = () => select(current);
+$('defaults').onclick = () => setMinutes([...DEFAULTS]);
+$('auto').onchange = scheduleSounds;
+document.addEventListener('keydown', e => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.target.type === 'number') return;
+  if (e.code === 'Space' && !e.target.closest('button, input')) { e.preventDefault(); toggle(); }
+  else if (e.key.toLowerCase() === 'r') select(current);
+  else if (['1', '2', '3'].includes(e.key)) select(e.key - 1);
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  tick();
+  if (running) { scheduleSounds(); keepAwake(); }
+});
+setInterval(tick, 200);
+showMinutes();
+render();
+</script>
+</body>
+</html>
